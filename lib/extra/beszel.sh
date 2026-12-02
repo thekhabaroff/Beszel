@@ -632,7 +632,7 @@ _beszel_finish_auto_install() {
 # Настраивает правила в уже активном UFW. Не устанавливает и не включает
 # firewall и не меняет его политики по умолчанию.
 # Вызов: _beszel_setup_firewall standalone — открыть только веб-порты Beszel.
-#         _beszel_setup_firewall --agent-node 45876 IP... — разрешить Agent только с IP Hub.
+#         _beszel_setup_firewall --agent-node 45876 IP... — разрешить SSH fallback Agent только с IP Hub.
 _beszel_setup_firewall() {
     local _with_http=true _mode=standalone
     if [ "${1:-}" = "--agent-node" ]; then
@@ -917,6 +917,22 @@ _beszel_do_update() {
     return 1
 }
 
+_beszel_main_dispatch_valid() {
+    local main_file="${1:-}"
+    local -a awk_args=()
+    if [ -n "$main_file" ]; then
+        [ -f "$main_file" ] || return 1
+        awk_args=("$main_file")
+    fi
+    awk '
+        index($0, "source \"${_beszel_lib}/core/ui.sh\"") { ui = 1 }
+        index($0, "source \"${_beszel_lib}/install/proxy_environment.sh\"") { proxy = 1 }
+        index($0, "source \"${_beszel_lib}/extra/beszel.sh\"") { module = 1 }
+        NF { last = $0 }
+        END { exit !(ui && proxy && module && last == "_beszel_main \"$@\"") }
+    ' "${awk_args[@]}"
+}
+
 _beszel_update_script_from_github() {
     local repo_dir="${SCRIPT_DIR:-}" remote_url="" temp_dir="" source_dir="" backup_dir="" parent_dir="" base_name=""
     [ -n "$repo_dir" ] && [ -d "$repo_dir" ] || return 1
@@ -930,8 +946,16 @@ _beszel_update_script_from_github() {
             https://github.com/thekhabaroff/Beszel|git@github.com:thekhabaroff/Beszel|ssh://git@github.com/thekhabaroff/Beszel) ;;
             *) return 1 ;;
         esac
-        git -C "$repo_dir" pull --ff-only origin master >/dev/null 2>&1 || return 1
+        git -C "$repo_dir" fetch origin master >/dev/null 2>&1 || return 1
+        git -C "$repo_dir" show FETCH_HEAD:beszel.sh 2>/dev/null | _beszel_main_dispatch_valid || return 1
+        git -C "$repo_dir" show FETCH_HEAD:beszel.sh 2>/dev/null | bash -n || return 1
+        git -C "$repo_dir" show FETCH_HEAD:bin/beszel 2>/dev/null | bash -n || return 1
+        git -C "$repo_dir" cat-file -e FETCH_HEAD:lib/core/ui.sh 2>/dev/null || return 1
+        git -C "$repo_dir" cat-file -e FETCH_HEAD:lib/install/proxy_environment.sh 2>/dev/null || return 1
+        git -C "$repo_dir" cat-file -e FETCH_HEAD:lib/extra/beszel.sh 2>/dev/null || return 1
+        git -C "$repo_dir" merge --ff-only FETCH_HEAD >/dev/null 2>&1 || return 1
         [ -f "${repo_dir}/beszel.sh" ] && [ -f "${repo_dir}/bin/beszel" ] || return 1
+        _beszel_main_dispatch_valid "${repo_dir}/beszel.sh" || return 1
         chmod +x "${repo_dir}/beszel.sh" "${repo_dir}/bin/beszel" || return 1
         return 0
     fi
@@ -948,7 +972,12 @@ _beszel_update_script_from_github() {
         -o "${temp_dir}/source.tar.gz" || \
        ! tar -xzf "${temp_dir}/source.tar.gz" --strip-components=1 -C "$source_dir" || \
        [ ! -f "${source_dir}/beszel.sh" ] || [ ! -f "${source_dir}/bin/beszel" ] || \
-       [ ! -d "${source_dir}/lib" ]; then
+       [ ! -f "${source_dir}/lib/core/ui.sh" ] || \
+       [ ! -f "${source_dir}/lib/install/proxy_environment.sh" ] || \
+       [ ! -f "${source_dir}/lib/extra/beszel.sh" ] || \
+       ! _beszel_main_dispatch_valid "${source_dir}/beszel.sh" || \
+       ! bash -n "${source_dir}/beszel.sh" || \
+       ! bash -n "${source_dir}/bin/beszel"; then
         rm -rf "$temp_dir"
         return 1
     fi
@@ -956,6 +985,12 @@ _beszel_update_script_from_github() {
         rm -rf "$temp_dir"
         return 1
     }
+    if ! _beszel_main_dispatch_valid "${source_dir}/beszel.sh" || \
+       ! bash -n "${source_dir}/beszel.sh" || \
+       ! bash -n "${source_dir}/bin/beszel"; then
+        rm -rf "$temp_dir"
+        return 1
+    fi
     chmod +x "${source_dir}/beszel.sh" "${source_dir}/bin/beszel" || {
         rm -rf "$temp_dir"
         return 1
@@ -1000,7 +1035,7 @@ _beszel_do_script_update() {
     fi
 
     echo
-    print_error "Не удалось обновить скрипт Beszel. Проверьте подключение к GitHub и локальные изменения."
+    print_error "Обновление не применено: проверьте GitHub, локальные изменения и точку входа Beszel."
     show_continue_prompt "Назад" || true
     return 1
 }
@@ -2190,19 +2225,29 @@ install_beszel_agent() {
     fi
 
     local BESZEL_HUB_URL BESZEL_AGENT_PORT BESZEL_KEY BESZEL_TOKEN
+    local BESZEL_CONNECTION_MODE BESZEL_CONNECTION_MODE_INPUT BESZEL_AGENT_DISABLE_SSH
     BESZEL_HUB_URL=""
     BESZEL_AGENT_PORT="45876"
     BESZEL_KEY=""
     BESZEL_TOKEN=""
+    BESZEL_CONNECTION_MODE="websocket"
+    BESZEL_CONNECTION_MODE_INPUT="1"
     local _step=1
 
-    while [ "$_step" -le 4 ]; do
+    while [ "$_step" -le 5 ]; do
         show_screen_header "🖥️  Подключение агента Beszel" "$BLUE"
         echo -e "${DARKGRAY}В панели Beszel нажмите «Добавить систему», затем скопируйте ключ и токен.${NC}"
         echo
         [ "$_step" -gt 1 ] && print_prompt_value "Домен панели Beszel" "$BESZEL_HUB_URL"
-        [ "$_step" -gt 2 ] && print_prompt_value "Порт агента" "$BESZEL_AGENT_PORT"
-        [ "$_step" -gt 3 ] && print_prompt_value "Ключ" "$BESZEL_KEY"
+        if [ "$_step" -gt 2 ]; then
+            if [ "$BESZEL_CONNECTION_MODE" = "websocket" ]; then
+                print_prompt_value "Способ подключения" "WebSocket-only"
+            else
+                print_prompt_value "Способ подключения" "WebSocket + SSH-резерв"
+            fi
+        fi
+        [ "$_step" -gt 3 ] && [ "$BESZEL_CONNECTION_MODE" = "ssh" ] && print_prompt_value "Порт агента" "$BESZEL_AGENT_PORT"
+        [ "$_step" -gt 4 ] && print_prompt_value "Ключ" "$BESZEL_KEY"
         case $_step in
             1) # URL
                 _mt_read_input BESZEL_HUB_URL "Домен панели Beszel ${DARKGRAY}(например monitor.example.com):" ""
@@ -2215,13 +2260,37 @@ install_beszel_agent() {
                 else
                     return 0   # Esc на 1-м шаге — выход в меню Beszel
                 fi ;;
-            2) # Порт
+            2) # Режим соединения
+                echo -e "${DARKGRAY}1 — WebSocket-only: агент подключается к Hub сам, входящий порт не нужен.${NC}"
+                echo -e "${DARKGRAY}2 — WebSocket + SSH-резерв: нужен входящий порт агента и активный UFW.${NC}"
+                _mt_read_input BESZEL_CONNECTION_MODE_INPUT "Выберите режим (1/2)" "1"
+                if [ $? -eq 0 ]; then
+                    case "${BESZEL_CONNECTION_MODE_INPUT:-1}" in
+                        1)
+                            BESZEL_CONNECTION_MODE="websocket"
+                            _step=4
+                            ;;
+                        2)
+                            BESZEL_CONNECTION_MODE="ssh"
+                            _step=3
+                            ;;
+                        *)
+                            echo
+                            print_error "Выберите 1 (WebSocket-only) или 2 (WebSocket + SSH-резерв)."
+                            CONTINUE_ENTER_LABEL="Повторить" show_continue_prompt "Назад"
+                            [ $? -eq 0 ] || (( _step-- ))
+                            ;;
+                    esac
+                else
+                    (( _step-- ))
+                fi ;;
+            3) # Порт SSH-резерва
                 _mt_read_input BESZEL_AGENT_PORT "Порт агента ${DARKGRAY}(по умолчанию 45876):" "45876"
                 if [ $? -eq 0 ]; then
                     [ -z "$BESZEL_AGENT_PORT" ] && BESZEL_AGENT_PORT="45876"
                     if [[ "$BESZEL_AGENT_PORT" =~ ^[0-9]+$ ]] && [ "$BESZEL_AGENT_PORT" -ge 1 ] && [ "$BESZEL_AGENT_PORT" -le 65535 ]; then
                         BESZEL_AGENT_PORT=$((10#$BESZEL_AGENT_PORT))
-                        (( _step++ ))
+                        _step=4
                     else
                         echo
                         print_error "Порт должен быть числом от 1 до 65535"
@@ -2231,7 +2300,7 @@ install_beszel_agent() {
                 else
                     (( _step-- ))
                 fi ;;
-            3) # Ключ
+            4) # Ключ
                 _mt_read_input BESZEL_KEY "Ключ ${DARKGRAY}(публичный ключ из панели):" ""
                 if [ $? -eq 0 ]; then
                     if [ -z "$BESZEL_KEY" ]; then
@@ -2240,9 +2309,13 @@ install_beszel_agent() {
                         (( _step++ ))
                     fi
                 else
-                    (( _step-- ))
+                    if [ "$BESZEL_CONNECTION_MODE" = "websocket" ]; then
+                        _step=2
+                    else
+                        (( _step-- ))
+                    fi
                 fi ;;
-            4) # Токен
+            5) # Токен
                 _mt_read_input BESZEL_TOKEN "Токен ${DARKGRAY}(токен из панели):" ""
                 if [ $? -eq 0 ]; then
                     if [ -z "$BESZEL_TOKEN" ]; then
@@ -2263,15 +2336,20 @@ install_beszel_agent() {
     }
 
     local -a BESZEL_HUB_IPS=()
-    mapfile -t BESZEL_HUB_IPS < <(_beszel_resolve_hub_ips "$BESZEL_HUB_URL")
-    if [ "${#BESZEL_HUB_IPS[@]}" -eq 0 ]; then
-        print_error "Не удалось получить IP панели из адреса ${BESZEL_HUB_URL}. Проверьте DNS и повторите установку."
-        show_continue_prompt || true
-        return 1
+    if [ "$BESZEL_CONNECTION_MODE" = "ssh" ]; then
+        mapfile -t BESZEL_HUB_IPS < <(_beszel_resolve_hub_ips "$BESZEL_HUB_URL")
+        if [ "${#BESZEL_HUB_IPS[@]}" -eq 0 ]; then
+            print_error "Не удалось получить IP панели из адреса ${BESZEL_HUB_URL}. Проверьте DNS и повторите установку."
+            show_continue_prompt || true
+            return 1
+        fi
+        echo
+        echo -e "${DARKGRAY}IP панели для входящего SSH-резерва: ${BESZEL_HUB_IPS[*]}${NC}"
+        echo -e "${DARKGRAY}Адреса должны принадлежать самому Hub, без CDN, прокси или Railway edge.${NC}"
+    else
+        echo
+        echo -e "${DARKGRAY}Входящий порт не открывается. Агент подключается к Hub по WebSocket.${NC}"
     fi
-    echo
-    echo -e "${DARKGRAY}IP панели для правила входящего доступа: ${BESZEL_HUB_IPS[*]}${NC}"
-    echo -e "${DARKGRAY}Домен должен указывать напрямую на сервер Hub, без CDN или прокси.${NC}"
 
     echo
     echo
@@ -2292,23 +2370,27 @@ install_beszel_agent() {
      ) </dev/null &    show_spinner --step "Обновление пакетов системы"
     echo
 
-    # ─── Правило для агента — только если UFW уже активен ───
-    local FIREWALL_RC=0
-    _beszel_setup_firewall --agent-node "${BESZEL_AGENT_PORT}" "${BESZEL_HUB_IPS[@]}" || FIREWALL_RC=$?
-    if [ "$FIREWALL_RC" -ne 0 ]; then
-        KEEP_CURSOR_HIDDEN=
-        trap - RETURN
-        case "$FIREWALL_RC" in
-            2) print_error "UFW не активен. Включите UFW с сохранённым доступом по SSH и повторите установку Agent." ;;
-            *) print_error "Не удалось безопасно ограничить порт агента правилами UFW." ;;
-        esac
-        show_continue_prompt || true
-        return 1
+    if [ "$BESZEL_CONNECTION_MODE" = "ssh" ]; then
+        # ─── SSH fallback — только через активный UFW с allowlist Hub ───
+        local FIREWALL_RC=0
+        _beszel_setup_firewall --agent-node "${BESZEL_AGENT_PORT}" "${BESZEL_HUB_IPS[@]}" || FIREWALL_RC=$?
+        if [ "$FIREWALL_RC" -ne 0 ]; then
+            KEEP_CURSOR_HIDDEN=
+            trap - RETURN
+            case "$FIREWALL_RC" in
+                2) print_error "UFW не активен. Включите UFW с сохранённым доступом по SSH и повторите установку Agent." ;;
+                *) print_error "Не удалось безопасно ограничить порт агента правилами UFW." ;;
+            esac
+            show_continue_prompt || true
+            return 1
+        fi
     fi
 
     # ─── Шаг 2: Создаём файлы ───
+    BESZEL_AGENT_DISABLE_SSH="false"
+    [ "$BESZEL_CONNECTION_MODE" = "websocket" ] && BESZEL_AGENT_DISABLE_SSH="true"
     (
-        _beszel_write_agent_compose "$BESZEL_AGENT_PORT" "$BESZEL_KEY" "$BESZEL_TOKEN" "$BESZEL_HUB_URL"
+        _beszel_write_agent_compose "$BESZEL_AGENT_PORT" "$BESZEL_KEY" "$BESZEL_TOKEN" "$BESZEL_HUB_URL" "" "$BESZEL_AGENT_DISABLE_SSH"
      ) </dev/null &    show_spinner --step "Подготовка файлов"
 
     (
@@ -2327,6 +2409,13 @@ install_beszel_agent() {
 
     echo
     echo -e "${GREEN}✅ Агент Beszel успешно установлен!${NC}"
+    echo
+    if [ "$BESZEL_CONNECTION_MODE" = "websocket" ]; then
+        echo -e "${DARKGRAY}Режим WebSocket-only: входящий порт не открывался, SSH-сервер Agent выключен.${NC}"
+        echo -e "${DARKGRAY}Для отключения SSH-резерва на стороне Hub задайте DISABLE_SSH=true в его настройках.${NC}"
+    else
+        echo -e "${DARKGRAY}Режим WebSocket + SSH-резерв: UFW добавил allow-правила TCP-порта для IP Hub; прочие адреса зависят от текущей политики UFW.${NC}"
+    fi
     echo
     echo -e "${BLUE}══════════════════════════════════════${NC}"
     show_install_complete_prompt || return 0
