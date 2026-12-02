@@ -2225,13 +2225,12 @@ install_beszel_agent() {
     fi
 
     local BESZEL_HUB_URL BESZEL_AGENT_PORT BESZEL_KEY BESZEL_TOKEN
-    local BESZEL_CONNECTION_MODE BESZEL_CONNECTION_MODE_INPUT BESZEL_AGENT_DISABLE_SSH
+    local BESZEL_CONNECTION_MODE BESZEL_AGENT_DISABLE_SSH
     BESZEL_HUB_URL=""
     BESZEL_AGENT_PORT="45876"
     BESZEL_KEY=""
     BESZEL_TOKEN=""
     BESZEL_CONNECTION_MODE="websocket"
-    BESZEL_CONNECTION_MODE_INPUT="1"
     local _step=1
 
     while [ "$_step" -le 5 ]; do
@@ -2261,29 +2260,20 @@ install_beszel_agent() {
                     return 0   # Esc на 1-м шаге — выход в меню Beszel
                 fi ;;
             2) # Режим соединения
-                echo -e "${DARKGRAY}1 — WebSocket-only: агент подключается к Hub сам, входящий порт не нужен.${NC}"
-                echo -e "${DARKGRAY}2 — WebSocket + SSH-резерв: нужен входящий порт агента и активный UFW.${NC}"
-                _mt_read_input BESZEL_CONNECTION_MODE_INPUT "Выберите режим (1/2)" "1"
-                if [ $? -eq 0 ]; then
-                    case "${BESZEL_CONNECTION_MODE_INPUT:-1}" in
-                        1)
-                            BESZEL_CONNECTION_MODE="websocket"
-                            _step=4
-                            ;;
-                        2)
-                            BESZEL_CONNECTION_MODE="ssh"
-                            _step=3
-                            ;;
-                        *)
-                            echo
-                            print_error "Выберите 1 (WebSocket-only) или 2 (WebSocket + SSH-резерв)."
-                            CONTINUE_ENTER_LABEL="Повторить" show_continue_prompt "Назад"
-                            [ $? -eq 0 ] || (( _step-- ))
-                            ;;
-                    esac
-                else
-                    (( _step-- ))
-                fi ;;
+                MENU_WIDTH=54
+                MENU_INITIAL_IDX=1
+                show_arrow_menu "🖥️  Способ подключения" \
+                    $'\x01WebSocket: агент сам подключается к Hub' \
+                    "🌐  WebSocket-only — без входящего порта" \
+                    $'\x01SSH-резерв: нужны TCP-порт и активный UFW' \
+                    "🔐  WebSocket + SSH-резерв"
+                local _mode_choice=$?
+                unset MENU_WIDTH MENU_INITIAL_IDX
+                case "$_mode_choice" in
+                    1) BESZEL_CONNECTION_MODE="websocket"; _step=4 ;;
+                    3) BESZEL_CONNECTION_MODE="ssh"; _step=3 ;;
+                    255) (( _step-- )) ;;
+                esac ;;
             3) # Порт SSH-резерва
                 _mt_read_input BESZEL_AGENT_PORT "Порт агента ${DARKGRAY}(по умолчанию 45876):" "45876"
                 if [ $? -eq 0 ]; then
